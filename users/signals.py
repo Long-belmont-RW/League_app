@@ -2,11 +2,13 @@ from django.db.models.signals import post_save, post_delete
 from django.dispatch import receiver
 from django.contrib.auth import get_user_model
 from .models import UserProfile, Notification
-from league.models import Coach, CoachRoles, Player, LineupPlayer
+from league.models import Coach, CoachRoles, Player, LineupPlayer, MatchStatus
 from django.db import transaction
 import logging
-from django.core.mail import send_mail
+from django.core.mail import EmailMultiAlternatives
 from django.conf import settings
+from django.template.loader import render_to_string
+from django.urls import reverse
 
 
 User = get_user_model()
@@ -125,94 +127,89 @@ def delete_user_profile_on_player_delete(sender, instance, **kwargs):
             logger.error(f"Error deleting UserProfile/User for Player (ID: {instance.id}): {e}", exc_info=True)
             raise
 
-from django.template.loader import render_to_string
-from django.core.mail import EmailMultiAlternatives
+# Lineups of matches in these states are still news to a player. Editing or
+# clearing the lineup of a finished match should not message anyone.
+NOTIFY_MATCH_STATUSES = (MatchStatus.SCHEDULED, MatchStatus.LIVE)
 
-@receiver(post_save, sender=LineupPlayer)
-def send_lineup_add_notification(sender, instance, created, **kwargs):
-    """Send notification to player when added to a lineup."""
-    if created:
-        logger.debug(f"send_lineup_add_notification triggered for player {instance.player.id}")
-        try:
-            user = instance.player.userprofile.user
-            logger.debug(f"User found for notification: {user.username}")
-            match_info = f"{instance.lineup.match.home_team} vs {instance.lineup.match.away_team} on {instance.lineup.match.date.strftime('%Y-%m-%d')}"
-            
-            # Create in-app notification
+
+def _send_email(msg):
+    try:
+        msg.send()
+    except Exception:
+        logger.exception("Failed to send lineup email to %s", msg.to)
+
+
+def _notify_lineup_change(lineup_player, added):
+    """Tell a player, in the app and by email, that they joined or left a lineup."""
+    player = lineup_player.player
+    match = lineup_player.lineup.match
+    if match.status not in NOTIFY_MATCH_STATUSES:
+        return
+
+    try:
+        user = player.userprofile.user
+    except UserProfile.DoesNotExist:
+        logger.debug("No user profile found for player %s. Skipping notification.", player.id)
+        return
+
+    match_info = f"{match.home_team} vs {match.away_team} on {match.date.strftime('%Y-%m-%d')}"
+    player_name = user.first_name or user.username
+    match_url = settings.BASE_URL + reverse('match_details', args=[match.id])
+
+    try:
+        if added:
             Notification.objects.create(
                 user=user,
                 title="You've been selected for a match lineup!",
                 message=f"You have been selected for the match: {match_info}. Check the lineup for details.",
-                match=instance.lineup.match
+                match=match,
+            )
+            subject = "You've Been Selected for a Match Lineup!"
+            body = (
+                f"Hi {player_name},\n\nYou have been selected for the match: {match_info}. "
+                f"Please log in to view the full lineup.\n\nView the lineup: {match_url}"
+            )
+        else:
+            Notification.objects.create(
+                user=user,
+                title="You've been removed from a match lineup",
+                message=f"You have been removed from the lineup for the match: {match_info}.",
+            )
+            subject = "Lineup Update for Your Upcoming Match"
+            body = (
+                f"Hi {player_name},\n\nYou have been removed from the lineup for the match: {match_info}."
+                f"\n\nSee the updated lineup: {match_url}"
             )
 
-            # Prepare email context
-            context = {
-                'player_name': user.first_name or user.username,
-                'match': instance.lineup.match,
-                'added': True,
-                'match_url': settings.BASE_URL + reverse('match_details', args=[instance.lineup.match.id]),
-            }
-            
-            # Render HTML and text versions
-            html_content = render_to_string('emails/lineup_notification.html', context)
-            text_content = f"Hi {context['player_name']},\n\nYou have been selected for the match: {match_info}. Please log in to view the full lineup.\n\nView the lineup: {context['match_url']}"
+        msg = EmailMultiAlternatives(
+            subject=subject,
+            body=body,
+            from_email=settings.DEFAULT_FROM_EMAIL,
+            to=[user.email],
+        )
+        msg.attach_alternative(
+            render_to_string('emails/lineup_notification.html', {
+                'player_name': player_name,
+                'match': match,
+                'added': added,
+                'match_url': match_url,
+            }),
+            "text/html",
+        )
+        # Only email once the lineup change is really saved.
+        transaction.on_commit(lambda: _send_email(msg))
+    except Exception:
+        logger.exception("Error sending lineup notification for player %s", player.id)
 
-            # Send email
-            msg = EmailMultiAlternatives(
-                subject="You've Been Selected for a Match Lineup!",
-                body=text_content,
-                from_email=settings.DEFAULT_FROM_EMAIL,
-                to=[user.email]
-            )
-            msg.attach_alternative(html_content, "text/html")
-            msg.send()
 
-        except UserProfile.DoesNotExist:
-            logger.debug(f"No user profile found for player {instance.player.id}. Skipping notification.")
-        except Exception as e:
-            logger.error(f"Error sending lineup add notification for player {instance.player.id}: {e}", exc_info=True)
+@receiver(post_save, sender=LineupPlayer)
+def send_lineup_add_notification(sender, instance, created, raw=False, **kwargs):
+    """Send notification to player when added to a lineup."""
+    if created and not raw:
+        _notify_lineup_change(instance, added=True)
 
 
 @receiver(post_delete, sender=LineupPlayer)
 def send_lineup_remove_notification(sender, instance, **kwargs):
     """Send notification to player when removed from a lineup."""
-    logger.debug(f"send_lineup_remove_notification triggered for player {instance.player.id}")
-    try:
-        user = instance.player.userprofile.user
-        logger.debug(f"User found for notification: {user.username}")
-        match_info = f"{instance.lineup.match.home_team} vs {instance.lineup.match.away_team} on {instance.lineup.match.date.strftime('%Y-%m-%d')}"
-
-        # Create in-app notification
-        Notification.objects.create(
-            user=user,
-            title="You've been removed from a match lineup",
-            message=f"You have been removed from the lineup for the match: {match_info}."
-        )
-
-        # Prepare email context
-        context = {
-            'player_name': user.first_name or user.username,
-            'match': instance.lineup.match,
-            'added': False,
-            'match_url': settings.BASE_URL + reverse('match_details', args=[instance.lineup.match.id]),
-        }
-
-        # Render HTML and text versions
-        html_content = render_to_string('emails/lineup_notification.html', context)
-        text_content = f"Hi {context['player_name']},\n\nYou have been removed from the lineup for the match: {match_info}.\n\nSee the updated lineup: {context['match_url']}"
-
-        # Send email
-        msg = EmailMultiAlternatives(
-            subject="Lineup Update for Your Upcoming Match",
-            body=text_content,
-            from_email=settings.DEFAULT_FROM_EMAIL,
-            to=[user.email]
-        )
-        msg.attach_alternative(html_content, "text/html")
-        msg.send()
-
-    except UserProfile.DoesNotExist:
-        logger.debug(f"No user profile found for player {instance.player.id}. Skipping notification.")
-    except Exception as e:
-        logger.error(f"Error sending lineup remove notification for player {instance.player.id}: {e}", exc_info=True)
+    _notify_lineup_change(instance, added=False)

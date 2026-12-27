@@ -1,3 +1,7 @@
+from io import StringIO
+
+from django.core import mail
+from django.core.management import call_command
 from django.test import TestCase, Client
 from django.utils import timezone
 from django.contrib.auth import get_user_model
@@ -397,12 +401,12 @@ class LineupNotificationTests(TestCase):
         if not hasattr(settings, 'DEFAULT_FROM_EMAIL'):
             settings.DEFAULT_FROM_EMAIL = 'test@example.com'
 
-    @patch('users.signals.send_mail')
-    def test_notification_created_on_add_and_remove(self, mock_send_mail):
+    def test_notification_created_on_add_and_remove(self):
         initial_count = Notification.objects.filter(user=self.user).count()
 
         # Add to lineup -> should notify and email
-        LineupPlayer.objects.create(lineup=self.lineup, player=self.profile.player, is_starter=True)
+        with self.captureOnCommitCallbacks(execute=True):
+            LineupPlayer.objects.create(lineup=self.lineup, player=self.profile.player, is_starter=True)
         self.assertEqual(
             Notification.objects.filter(user=self.user).count(), initial_count + 1
         )
@@ -411,7 +415,8 @@ class LineupNotificationTests(TestCase):
         )
 
         # Remove from lineup -> should notify and email again
-        LineupPlayer.objects.filter(lineup=self.lineup, player=self.profile.player).delete()
+        with self.captureOnCommitCallbacks(execute=True):
+            LineupPlayer.objects.filter(lineup=self.lineup, player=self.profile.player).delete()
         self.assertEqual(
             Notification.objects.filter(user=self.user).count(), initial_count + 2
         )
@@ -419,8 +424,86 @@ class LineupNotificationTests(TestCase):
             Notification.objects.filter(user=self.user, title__icontains='removed').exists()                          
         )
                                                                                                                       
-        # Email + realtime called for both actions                                                                    
-        self.assertEqual(mock_send_mail.call_count, 2)
+        # One email for each change
+        self.assertEqual([m.to for m in mail.outbox], [['p1@example.com']] * 2)
+        self.assertIn('Selected', mail.outbox[0].subject)
+        self.assertIn('Lineup Update', mail.outbox[1].subject)
+
+    def test_finished_match_lineup_changes_notify_nobody(self):
+        self.match.status = MatchStatus.FINISHED
+        self.match.save()
+        with self.captureOnCommitCallbacks(execute=True):
+            LineupPlayer.objects.create(lineup=self.lineup, player=self.profile.player)
+            self.lineup.lineupplayer_set.all().delete()
+        self.assertEqual(Notification.objects.count(), 0)
+        self.assertEqual(mail.outbox, [])
+
+
+class LineupSaveNotificationTests(TestCase):
+    """Saving through the lineup manager only notifies players whose selection changed."""
+
+    def setUp(self):
+        self.league = League.objects.create(year=2025, session='S', is_active=True)
+        self.team = Team.objects.create(name='Dragons')
+        self.match = Match.objects.create(
+            season=self.league, home_team=self.team, away_team=Team.objects.create(name='Knights'),
+            date=timezone.now(),
+        )
+        self.player_ids = []
+        for i in range(12):
+            user = get_user_model().objects.create_user(email=f'p{i}@example.com', password='x', role='player')
+            player = user.userprofile.player
+            PlayerSeasonParticipation.objects.create(player=player, team=self.team, league=self.league)
+            self.player_ids.append(player.id)
+        self.client.force_login(
+            get_user_model().objects.create_user(email='admin@example.com', password='x', role='admin')
+        )
+
+    def _save(self, starters, substitutes=()):
+        mail.outbox.clear()
+        Notification.objects.all().delete()
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(
+                reverse('manage_lineup', args=[self.match.id]),
+                json.dumps({'team_id': self.team.id, 'starters': starters, 'substitutes': list(substitutes)}),
+                content_type='application/json',
+            )
+        self.assertEqual(response.status_code, 200, response.content)
+        return response.json()['data']
+
+    def _notified(self, title_part):
+        return set(
+            Notification.objects.filter(title__icontains=title_part).values_list('user__email', flat=True)
+        )
+
+    def test_first_save_notifies_every_selected_player(self):
+        self._save(self.player_ids[:11])
+        self.assertEqual(self._notified('selected'), {f'p{i}@example.com' for i in range(11)})
+        self.assertEqual(self._notified('removed'), set())
+        self.assertEqual(len(mail.outbox), 11)
+
+    def test_resaving_the_same_lineup_notifies_nobody(self):
+        self._save(self.player_ids[:11])
+        self._save(self.player_ids[:11])
+        self.assertEqual(Notification.objects.count(), 0)
+        self.assertEqual(mail.outbox, [])
+
+    def test_swapping_one_player_notifies_only_those_two(self):
+        self._save(self.player_ids[:11])
+        self._save(self.player_ids[1:12])
+        self.assertEqual(self._notified('selected'), {'p11@example.com'})
+        self.assertEqual(self._notified('removed'), {'p0@example.com'})
+        self.assertEqual(len(mail.outbox), 2)
+
+    def test_reordering_and_benching_are_saved(self):
+        self._save(self.player_ids[:11], self.player_ids[11:])
+        starters = [self.player_ids[11], *reversed(self.player_ids[1:11])]
+        data = self._save(starters, [self.player_ids[0]])
+        self.assertEqual([p['id'] for p in data['starters']], starters)
+        self.assertEqual([p['id'] for p in data['substitutes']], [self.player_ids[0]])
+        lineup = Lineup.objects.get(match=self.match, team=self.team)
+        self.assertEqual([lp.player_id for lp in lineup.get_starters()], starters)
+
 
 class TestComprehensiveLeagueUpdate(TestCase):
     def setUp(self):
@@ -715,7 +798,7 @@ class MatchDetailsViewTests(TestCase):
 
     def test_match_events_visible_to_all_users(self):
         # Admin adds an event
-        self.client.login(username='admin', password='password')
+        self.client.login(email='admin@test.com', password='password')
         self.client.post(reverse('match_details', args=[self.match.id]), {
             'event_type': 'GOAL',
             'player': self.player.id,
@@ -724,13 +807,13 @@ class MatchDetailsViewTests(TestCase):
         self.client.logout()
 
         # Regular user views the page
-        self.client.login(username='user', password='password')
+        self.client.login(email='user@test.com', password='password')
         response = self.client.get(reverse('match_details', args=[self.match.id]))
         self.assertContains(response, 'First goal!')
         self.assertEqual(len(response.context['events']), 1)
 
         # Admin adds another event
-        self.client.login(username='admin', password='password')
+        self.client.login(email='admin@test.com', password='password')
         self.client.post(reverse('match_details', args=[self.match.id]), {
             'event_type': 'YELLOW_CARD',
             'player': self.player.id,
@@ -739,11 +822,22 @@ class MatchDetailsViewTests(TestCase):
         self.client.logout()
 
         # Regular user views the page again
-        self.client.login(username='user', password='password')
+        self.client.login(email='user@test.com', password='password')
         response = self.client.get(reverse('match_details', args=[self.match.id]))
         self.assertContains(response, 'First goal!')
         self.assertContains(response, 'Yellow card for diving.')
         self.assertEqual(len(response.context['events']), 2)
+
+    def test_only_staff_can_add_match_events(self):
+        url = reverse('match_details', args=[self.match.id])
+        payload = {'event_type': 'COMMENTARY', 'commentary': 'Not allowed'}
+
+        self.assertEqual(self.client.post(url, payload).status_code, 403)
+
+        self.client.login(email='user@test.com', password='password')
+        self.assertEqual(self.client.post(url, payload).status_code, 403)
+
+        self.assertEqual(self.match.events.count(), 0)
 
 
 class PlayerProfileViewTests(TestCase):
@@ -815,3 +909,103 @@ class PlayerProfileViewTests(TestCase):
 
         # Check if the correct template is used
         self.assertTemplateUsed(response, 'player_profile.html')
+
+
+class MatchListViewTests(TestCase):
+    def test_htmx_request_gets_the_page(self):
+        response = self.client.get(reverse('match_list'), headers={'HX-Request': 'true'})
+        self.assertEqual(response.status_code, 200)
+
+    def test_filters_and_groups_matches(self):
+        league = League.objects.create(year=2025, session='S', is_active=True)
+        dragons, knights, wolves = [Team.objects.create(name=n) for n in ('Dragons', 'Knights', 'Wolves')]
+        wanted = Match.objects.create(
+            season=league, home_team=dragons, away_team=knights, date=timezone.now(), status=MatchStatus.LIVE
+        )
+        Match.objects.create(season=league, home_team=knights, away_team=wolves, date=timezone.now())
+
+        response = self.client.get(reverse('match_list'), {'team_search': 'drag'})
+
+        self.assertEqual(list(response.context['live_matches']), [wanted])
+        self.assertEqual(list(response.context['upcoming_matches']), [])
+
+
+class StandingsOrderTests(TestCase):
+    """Teams level on points are separated by goal difference, then goals scored."""
+
+    def setUp(self):
+        self.league = League.objects.create(year=2025, session='S', is_active=True)
+        for name, points, scored, conceded in (
+            ('Third', 3, 9, 8),
+            ('First', 3, 5, 0),
+            ('Second', 3, 4, 1),
+            ('Fourth', 1, 20, 0),
+        ):
+            TeamSeasonParticipation.objects.create(
+                team=Team.objects.create(name=name), league=self.league,
+                points=points, goals_scored=scored, goals_conceded=conceded,
+            )
+        self.expected = ['First', 'Second', 'Third', 'Fourth']
+
+    def test_league_table_page(self):
+        response = self.client.get(reverse('league_table', args=[self.league.id]))
+        standings = response.context['standings']
+        self.assertEqual([row['team'].name for row in standings], self.expected)
+        self.assertEqual([row['position'] for row in standings], [1, 2, 3, 4])
+
+    def test_home_page(self):
+        response = self.client.get(reverse('home'))
+        self.assertEqual([row.team.name for row in response.context['league_table']], self.expected[:3])
+
+    def test_fan_dashboard(self):
+        self.client.force_login(User.objects.create_user(email='fan@example.com', password='x'))
+        response = self.client.get(reverse('fan_dashboard'))
+        self.assertEqual([row.team.name for row in response.context['standings_top']], self.expected)
+
+
+class MatchesPlayedTests(TestCase):
+    def setUp(self):
+        self.league = League.objects.create(year=2025, session='S', is_active=True)
+        self.team = Team.objects.create(name='Home')
+        self.player = Player.objects.create(first_name='A', last_name='B', position='FW')
+        self.participation = PlayerSeasonParticipation.objects.create(
+            player=self.player, team=self.team, league=self.league
+        )
+        self.match = Match.objects.create(
+            season=self.league, home_team=self.team, away_team=Team.objects.create(name='Away'), date=timezone.now()
+        )
+
+    def _matches_played(self):
+        self.participation.refresh_from_db()
+        return self.participation.matches_played
+
+    def _set_status(self, status):
+        self.match.status = status
+        self.match.save()
+
+    def test_counts_finished_matches_only(self):
+        PlayerStats.objects.create(match=self.match, player=self.player)
+        self.assertEqual(self._matches_played(), 0)
+
+        self._set_status(MatchStatus.FINISHED)
+        self.assertEqual(self._matches_played(), 1)
+
+        self._set_status(MatchStatus.SCHEDULED)
+        self.assertEqual(self._matches_played(), 0)
+
+    def test_deleting_the_match_removes_it(self):
+        self._set_status(MatchStatus.FINISHED)
+        PlayerStats.objects.create(match=self.match, player=self.player)
+        self.assertEqual(self._matches_played(), 1)
+        self.match.delete()
+        self.assertEqual(self._matches_played(), 0)
+
+    def test_recalculate_command_repairs_old_counts(self):
+        League.objects.create(year=2025, session='F')  # two seasons in the same year
+        self._set_status(MatchStatus.FINISHED)
+        PlayerStats.objects.create(match=self.match, player=self.player)
+        PlayerSeasonParticipation.objects.update(matches_played=0)
+
+        call_command('recalculate_league', '2025', stdout=StringIO())
+
+        self.assertEqual(self._matches_played(), 1)

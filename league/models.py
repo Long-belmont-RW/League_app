@@ -161,31 +161,26 @@ class Match(models.Model):
         
         super().save(*args, **kwargs)
 
+    HALF_TIME_START = 45
+    HALF_TIME_BREAK = 15
+    FULL_TIME = 90
+    MAX_STOPPAGE_SHOWN = 15
+
+    def _get_playing_minutes(self):
+        """Minutes played, not counting the half-time break. None unless live."""
+        elapsed = self.get_raw_elapsed_minutes()
+        if elapsed is None or elapsed <= self.HALF_TIME_START:
+            return elapsed
+        # The clock stands still at 45 during the break.
+        return max(self.HALF_TIME_START, elapsed - self.HALF_TIME_BREAK)
+
     def get_current_minute(self):
         """
-        Returns the current minute of the match if the match is live, 
-        otherwise returns None. This version accounts for a 15-minute half-time break.
+        Returns the current minute of the match (capped at 90) if the match is
+        live, otherwise returns None. Accounts for a 15-minute half-time break.
         """
-        if self.status != MatchStatus.LIVE:
-            return None
-
-        kickoff_time = self.actual_kickoff_time or self.date
-        now = timezone.now()
-
-        if kickoff_time > now:
-            return 0
-
-        elapsed_time = now - kickoff_time
-        total_minutes = int(elapsed_time.total_seconds() // 60)
-
-        # Standard match is 90 minutes + half-time.
-        # If elapsed time is greater than 45 minutes, we assume half-time has started or passed.
-        if total_minutes > 45:
-            # Subtract 15 minutes for the half-time break.
-            # We cap the result at 90 to handle post-match scenarios gracefully.
-            return min(90, total_minutes - 15)
-        
-        return total_minutes
+        minutes = self._get_playing_minutes()
+        return None if minutes is None else min(self.FULL_TIME, minutes)
 
     @property
     def get_display_minute(self):
@@ -193,20 +188,22 @@ class Match(models.Model):
         Returns a user-friendly string for displaying the match minute,
         handling half-time and extra time formatting.
         """
-        current_minutes = self.get_current_minute()
-
-        if current_minutes is None:
+        minutes = self._get_playing_minutes()
+        if minutes is None:
             return ""
 
-        if self.status == MatchStatus.LIVE and 45 <= self.get_raw_elapsed_minutes() < 60:
+        half_time_end = self.HALF_TIME_START + self.HALF_TIME_BREAK
+        if self.HALF_TIME_START <= self.get_raw_elapsed_minutes() < half_time_end:
             return "HT"
 
-        if current_minutes > 90:
-            extra_time = current_minutes - 90
+        extra_time = minutes - self.FULL_TIME
+        if extra_time > self.MAX_STOPPAGE_SHOWN:
+            # Most likely nobody has marked the match as finished yet.
+            return "90+'"
+        if extra_time > 0:
             return f"90 + {extra_time}'"
-            
-        return f"{current_minutes}'"
-        
+        return f"{minutes}'"
+
     def get_raw_elapsed_minutes(self):
         """Helper to get total elapsed minutes without half-time adjustment."""
         if self.status != MatchStatus.LIVE:
@@ -334,11 +331,15 @@ class PlayerSeasonParticipation(models.Model):
             total_yellow_cards=Sum('yellow_cards'),
             total_red_cards=Sum('red_cards')
         )
+        # A player has one PlayerStats row for every match they were in the squad for.
+        self.matches_played = self.get_player_stats().filter(
+            match__status=MatchStatus.FINISHED
+        ).count()
         self.goals = stats['total_goals'] or 0
         self.assists = stats['total_assists'] or 0
         self.yellow_cards = stats['total_yellow_cards'] or 0
         self.red_cards = stats['total_red_cards'] or 0
-        self.save(update_fields=['goals', 'assists', 'yellow_cards', 'red_cards'])
+        self.save(update_fields=['matches_played', 'goals', 'assists', 'yellow_cards', 'red_cards'])
 
     class Meta:
         unique_together = ('player', 'team', 'league')
@@ -386,7 +387,12 @@ class TeamSeasonParticipation(models.Model):
 
     class Meta:
         unique_together = ["team", "league"]
-        ordering = ['-points', '-goals_scored', 'goals_conceded']
+        # League table order: points, then goal difference, then goals scored
+        ordering = [
+            '-points',
+            (F('goals_scored') - F('goals_conceded')).desc(),
+            '-goals_scored',
+        ]
     
     
     def update_stats(self):

@@ -286,14 +286,10 @@ class UserViewsAndSignalsTest(TestCase):
 
         # POST request to create a new admin
         user_count_before = User.objects.count()
-        response = self.client.post(reverse('register'), {
+        response = self.client.post(reverse('create_user'), {
             'username': 'newadmin',
             'email': 'newadmin@example.com',
-            'password': 'newpassword123',
-            'password2': 'newpassword123',
             'role': 'admin',
-            'birth': '1990-01-01',
-            'gender': 'M',
         })
 
         # Check that the user was created and has the correct role
@@ -488,3 +484,104 @@ class CreateUserViewTest(TestCase):
         )
 
         self.assertTrue(login_successful)
+
+
+class PublicRegistrationTests(TestCase):
+    """Rules for the public sign-up form."""
+
+    def _register(self, **overrides):
+        data = {
+            'username': 'someone',
+            'email': 'someone@example.com',
+            'password': 'a-Long-passphrase-42',
+            'password2': 'a-Long-passphrase-42',
+            'gender': 'F',
+            **overrides,
+        }
+        return self.client.post(reverse('register'), data)
+
+    def test_requested_role_is_ignored(self):
+        for role in ('coach', 'player', 'admin'):
+            with self.subTest(role=role):
+                self.client.logout()
+                self._register(username=role, email=f'{role}@example.com', role=role)
+                user = User.objects.get(username=role)
+                self.assertEqual(user.role, 'fan')
+                self.assertFalse(user.is_staff)
+        self.assertFalse(Coach.objects.exists())
+        self.assertFalse(Player.objects.exists())
+
+    def test_weak_passwords_are_rejected(self):
+        for password in ('1', '12345678', 'password', 'someone@example'):
+            with self.subTest(password=password):
+                response = self._register(password=password, password2=password)
+                self.assertEqual(response.status_code, 200)
+                self.assertIn('password', response.context['form'].errors)
+        self.assertFalse(User.objects.exists())
+
+    def test_blank_password_shows_an_error(self):
+        response = self._register(password='')
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('password', response.context['form'].errors)
+
+    def test_mismatched_passwords_show_an_error(self):
+        response = self._register(password2='something-Else-42')
+        self.assertIn('password2', response.context['form'].errors)
+
+
+class SafeRedirectTests(TestCase):
+    """'next' must never send a user to another site."""
+
+    def setUp(self):
+        self.user = User.objects.create_user(email='fan@example.com', password='password123')
+
+    def _login(self, next_url):
+        return self.client.post(
+            reverse('login'),
+            {'username': 'fan@example.com', 'password': 'password123', 'next': next_url},
+        )
+
+    def test_login_ignores_external_next(self):
+        for next_url in ('https://evil.example/', '//evil.example/', 'javascript:alert(1)'):
+            with self.subTest(next_url=next_url):
+                self.assertRedirects(self._login(next_url), reverse('home'), fetch_redirect_response=False)
+
+    def test_login_follows_local_next(self):
+        self.assertRedirects(self._login('/teams/?page=1'), '/teams/?page=1', fetch_redirect_response=False)
+
+    def test_profile_edit_ignores_external_next(self):
+        self.client.force_login(self.user)
+        response = self.client.post(reverse('profile_edit'), {
+            'username': self.user.username,
+            'email': self.user.email,
+            'gender': 'M',
+            'next': 'https://evil.example/',
+        })
+        self.assertRedirects(response, reverse('fan_dashboard'), fetch_redirect_response=False)
+
+
+class DashboardWithoutDataTests(TestCase):
+    """Dashboards must load before any league has been created."""
+
+    def test_dashboards_load_without_a_league(self):
+        for role in ('coach', 'player', 'fan', 'admin'):
+            with self.subTest(role=role):
+                self.client.force_login(User.objects.create_user(email=f'{role}@example.com', password='x', role=role))
+                response = self.client.get(reverse(f'{role}_dashboard'))
+                self.assertEqual(response.status_code, 200)
+
+    def test_missing_profile_redirects_home(self):
+        for role in ('coach', 'player'):
+            with self.subTest(role=role):
+                user = User.objects.create_user(email=f'{role}@example.com', password='x', role=role)
+                self.client.force_login(user)  # logging in recreates a missing profile
+                user.userprofile.delete()
+                self.assertRedirects(self.client.get(reverse(f'{role}_dashboard')), reverse('home'))
+
+
+@override_settings(SOCIALACCOUNT_PROVIDERS={})
+class LoginPageTests(TestCase):
+    def test_login_page_loads_without_google_configured(self):
+        response = self.client.get(reverse('login'))
+        self.assertEqual(response.status_code, 200)
+        self.assertNotContains(response, 'Continue with Google')
