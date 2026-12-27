@@ -241,6 +241,7 @@ def coach_dashboard_view(request):
     if not coach_profile or not coach_profile.coach:
         logger.error(f"Coach profile not found for user: {request.user.username}")
         messages.error(request, "Coach profile not found.")
+        return redirect('home')
 
     #Get the latest league
     latest_league = League.objects.order_by('-created_at').first()
@@ -366,6 +367,7 @@ def player_dashboard_view(request):
     if not player_profile or not player_profile.player:
         logger.error(f"Player profile not found for user: {request.user.username}")
         messages.error(request, "Player profile not found.")
+        return redirect('home')
 
     # Resolve active league with safe fallback
     latest_league = (
@@ -374,6 +376,7 @@ def player_dashboard_view(request):
     )
     logger.info(f"Latest league: {latest_league.year if latest_league else 'None'}")
 
+    player_team = None
     if latest_league:
           # Get the player's recent team
         

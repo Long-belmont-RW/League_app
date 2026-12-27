@@ -911,6 +911,25 @@ class PlayerProfileViewTests(TestCase):
         self.assertTemplateUsed(response, 'player_profile.html')
 
 
+class MatchListViewTests(TestCase):
+    def test_htmx_request_gets_the_page(self):
+        response = self.client.get(reverse('match_list'), headers={'HX-Request': 'true'})
+        self.assertEqual(response.status_code, 200)
+
+    def test_filters_and_groups_matches(self):
+        league = League.objects.create(year=2025, session='S', is_active=True)
+        dragons, knights, wolves = [Team.objects.create(name=n) for n in ('Dragons', 'Knights', 'Wolves')]
+        wanted = Match.objects.create(
+            season=league, home_team=dragons, away_team=knights, date=timezone.now(), status=MatchStatus.LIVE
+        )
+        Match.objects.create(season=league, home_team=knights, away_team=wolves, date=timezone.now())
+
+        response = self.client.get(reverse('match_list'), {'team_search': 'drag'})
+
+        self.assertEqual(list(response.context['live_matches']), [wanted])
+        self.assertEqual(list(response.context['upcoming_matches']), [])
+
+
 class StandingsOrderTests(TestCase):
     """Teams level on points are separated by goal difference, then goals scored."""
 
