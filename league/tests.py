@@ -715,7 +715,7 @@ class MatchDetailsViewTests(TestCase):
 
     def test_match_events_visible_to_all_users(self):
         # Admin adds an event
-        self.client.login(username='admin', password='password')
+        self.client.login(email='admin@test.com', password='password')
         self.client.post(reverse('match_details', args=[self.match.id]), {
             'event_type': 'GOAL',
             'player': self.player.id,
@@ -724,13 +724,13 @@ class MatchDetailsViewTests(TestCase):
         self.client.logout()
 
         # Regular user views the page
-        self.client.login(username='user', password='password')
+        self.client.login(email='user@test.com', password='password')
         response = self.client.get(reverse('match_details', args=[self.match.id]))
         self.assertContains(response, 'First goal!')
         self.assertEqual(len(response.context['events']), 1)
 
         # Admin adds another event
-        self.client.login(username='admin', password='password')
+        self.client.login(email='admin@test.com', password='password')
         self.client.post(reverse('match_details', args=[self.match.id]), {
             'event_type': 'YELLOW_CARD',
             'player': self.player.id,
@@ -739,11 +739,22 @@ class MatchDetailsViewTests(TestCase):
         self.client.logout()
 
         # Regular user views the page again
-        self.client.login(username='user', password='password')
+        self.client.login(email='user@test.com', password='password')
         response = self.client.get(reverse('match_details', args=[self.match.id]))
         self.assertContains(response, 'First goal!')
         self.assertContains(response, 'Yellow card for diving.')
         self.assertEqual(len(response.context['events']), 2)
+
+    def test_only_staff_can_add_match_events(self):
+        url = reverse('match_details', args=[self.match.id])
+        payload = {'event_type': 'COMMENTARY', 'commentary': 'Not allowed'}
+
+        self.assertEqual(self.client.post(url, payload).status_code, 403)
+
+        self.client.login(email='user@test.com', password='password')
+        self.assertEqual(self.client.post(url, payload).status_code, 403)
+
+        self.assertEqual(self.match.events.count(), 0)
 
 
 class PlayerProfileViewTests(TestCase):

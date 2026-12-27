@@ -1,6 +1,6 @@
 from django import forms
 from django.contrib.auth.forms import UserCreationForm, AuthenticationForm
-from django.contrib.auth import authenticate
+from django.contrib.auth import authenticate, password_validation
 from league.models import Coach, Player, Team, League, TeamSeasonParticipation
 from .models import User, UserProfile  # Assuming User extends AbstractUser
 
@@ -15,22 +15,36 @@ class EmailAuthenticationForm(AuthenticationForm):
 
 
 class UserRegistrationForm(forms.ModelForm):
+    """Public sign-up. Always creates a fan account.
+
+    Coaches and players join through an invitation, or are created by an admin
+    or coach, so the role is deliberately not a field here.
+    """
     password = forms.CharField(widget=forms.PasswordInput)
     password2 = forms.CharField(label='Confirm password', widget=forms.PasswordInput)
 
     class Meta:
         model = User
-        fields = ('username', 'email', 'birth', 'gender', 'role')
-
-    def __init__(self, *args, **kwargs):
-        super(UserRegistrationForm, self).__init__(*args, **kwargs)
-        self.fields['role'].choices = [choice for choice in self.fields['role'].choices if choice[0] != 'admin']
+        fields = ('username', 'email', 'birth', 'gender')
 
     def clean_password2(self):
-        cd = self.cleaned_data
-        if cd['password'] != cd['password2']:
+        # 'password' is missing from cleaned_data when it was left blank.
+        password = self.cleaned_data.get('password')
+        password2 = self.cleaned_data['password2']
+        if password and password != password2:
             raise forms.ValidationError('Passwords don\'t match.')
-        return cd['password2']
+        return password2
+
+    def _post_clean(self):
+        super()._post_clean()
+        # Runs after self.instance is populated, so the password can also be
+        # compared with the username and email.
+        password = self.cleaned_data.get('password')
+        if password:
+            try:
+                password_validation.validate_password(password, self.instance)
+            except forms.ValidationError as error:
+                self.add_error('password', error)
 
     def clean_email(self):
         email = self.cleaned_data.get('email')
