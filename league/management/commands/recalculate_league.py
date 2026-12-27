@@ -1,31 +1,33 @@
-from django.core.management.base import BaseCommand
-from league.models import League, TeamSeasonParticipation
+from django.core.management.base import BaseCommand, CommandError
+from league.models import League, PlayerSeasonParticipation, TeamSeasonParticipation
 
 
 class Command(BaseCommand):
-    help = "Recalculates all statistics for all teams in a specified league"
+    help = "Recalculates all statistics for all teams and players in the seasons of a given year"
 
 
     def add_arguments(self, parser):
-        parser.add_argument('league_year', type=str, help='The league year')
+        parser.add_argument('league_year', type=int, help='The league year')
 
     def handle(self, *args, **options):
         league_year = options['league_year']
 
-        try:
-            league = League.objects.get(year=league_year)
-        except League.DoesNotExist:
-            league = League.objects.all().first()
-        
-        self.stdout.write(f'Recalculating stats for league: {league}....')
-        
-         # Get all team participations for this league
-        participations = TeamSeasonParticipation.objects.filter(league=league)
-        
-        count = 0
-        for participation in participations:
-            self.stdout.write(f'Updating stats for {participation.team.name}...')
-            participation.update_stats()
-            count += 1
-            
-        self.stdout.write(self.style.SUCCESS(f'Successfully recalculated stats for {count} teams in {league}.'))
+        # A year can hold both a spring and a fall season
+        leagues = League.objects.filter(year=league_year)
+        if not leagues:
+            raise CommandError(f'No league found for {league_year}.')
+
+        for league in leagues:
+            self.stdout.write(f'Recalculating stats for league: {league}....')
+
+            teams = TeamSeasonParticipation.objects.filter(league=league)
+            for participation in teams:
+                participation.update_stats()
+
+            players = PlayerSeasonParticipation.objects.filter(league=league)
+            for participation in players:
+                participation.update_totals()
+
+            self.stdout.write(self.style.SUCCESS(
+                f'Successfully recalculated stats for {len(teams)} teams and {len(players)} players in {league}.'
+            ))

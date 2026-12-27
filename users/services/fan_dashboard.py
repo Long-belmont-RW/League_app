@@ -82,8 +82,7 @@ def build_leaders_section(latest_league, leaders_limit=5):
 
     standings = (
         TeamSeasonParticipation.objects.filter(league=latest_league)
-        .select_related('team')
-        .order_by('-points', '-goals_scored', 'goals_conceded')[:leaders_limit]
+        .select_related('team')[:leaders_limit]  # default ordering is table order
     )
 
     psp_base = (
