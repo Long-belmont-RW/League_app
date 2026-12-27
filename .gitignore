@@ -29,3 +29,6 @@ media/
 node_modules/
 debug.log
 error.txt
+
+# Database exports (contain personal data)
+data_dump.json
