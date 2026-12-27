@@ -558,3 +558,30 @@ class SafeRedirectTests(TestCase):
             'next': 'https://evil.example/',
         })
         self.assertRedirects(response, reverse('fan_dashboard'), fetch_redirect_response=False)
+
+
+class DashboardWithoutDataTests(TestCase):
+    """Dashboards must load before any league has been created."""
+
+    def test_dashboards_load_without_a_league(self):
+        for role in ('coach', 'player', 'fan', 'admin'):
+            with self.subTest(role=role):
+                self.client.force_login(User.objects.create_user(email=f'{role}@example.com', password='x', role=role))
+                response = self.client.get(reverse(f'{role}_dashboard'))
+                self.assertEqual(response.status_code, 200)
+
+    def test_missing_profile_redirects_home(self):
+        for role in ('coach', 'player'):
+            with self.subTest(role=role):
+                user = User.objects.create_user(email=f'{role}@example.com', password='x', role=role)
+                self.client.force_login(user)  # logging in recreates a missing profile
+                user.userprofile.delete()
+                self.assertRedirects(self.client.get(reverse(f'{role}_dashboard')), reverse('home'))
+
+
+@override_settings(SOCIALACCOUNT_PROVIDERS={})
+class LoginPageTests(TestCase):
+    def test_login_page_loads_without_google_configured(self):
+        response = self.client.get(reverse('login'))
+        self.assertEqual(response.status_code, 200)
+        self.assertNotContains(response, 'Continue with Google')
