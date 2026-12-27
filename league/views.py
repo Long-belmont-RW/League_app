@@ -727,6 +727,9 @@ def match_details(request, match_id):
         away_lineup_subs = away_lineup.get_substitutes()
 
     if request.method == 'POST':
+        # The template only shows this form to staff; enforce it here as well.
+        if not request.user.is_staff:
+            raise PermissionDenied("Only staff can add match events.")
         form = MatchEventForm(request.POST, match=match)
         if form.is_valid():
             event = form.save(commit=False)

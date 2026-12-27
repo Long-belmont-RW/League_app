@@ -18,6 +18,7 @@ from league.models import (
     Lineup,
 )
 from django.utils import timezone
+from django.utils.http import url_has_allowed_host_and_scheme
 
 from .utils import get_season_progress, get_team_season_progress, get_win_ratio, get_matches_completed
 from .forms import UserRegistrationForm, EmailAuthenticationForm, InvitationRegistrationForm, CustomUserCreationForm, UserAccountForm, UserProfileForm, PlayerCreationForm, PlayerBulkUploadForm
@@ -45,6 +46,19 @@ def get_dashboard_url(user):
     elif user.role == 'fan':
         return reverse('fan_dashboard')
     return reverse('home') # Default fallback
+
+
+def get_safe_next_url(request):
+    """Return the requested 'next' URL only if it stays on this site, else None."""
+    next_url = request.POST.get('next') or request.GET.get('next')
+    if next_url and url_has_allowed_host_and_scheme(
+        next_url,
+        allowed_hosts={request.get_host()},
+        require_https=request.is_secure(),
+    ):
+        return next_url
+    return None
+
 from .services.bulk_upload import import_players_csv_for_team
 
 
@@ -65,8 +79,7 @@ def login_view(request):
             if user is not None:
                 login(request, user)
 
-                # Get the 'next' parameter if it exists
-                next_url = request.POST.get('next') or request.GET.get('next')
+                next_url = get_safe_next_url(request)
                 if next_url:
                     return redirect(next_url)
                 
@@ -636,8 +649,7 @@ def profile_edit_view(request):
                 profile_form.save_m2m()
 
             messages.success(request, 'Profile updated successfully.')
-            next_url = request.POST.get('next') or request.GET.get('next')
-            return redirect(next_url or get_dashboard_url(request.user))
+            return redirect(get_safe_next_url(request) or get_dashboard_url(request.user))
         else:
             # Only show profile form errors if it's not a password change attempt
             if 'change_password' not in request.POST:
