@@ -10,6 +10,7 @@ def get_league_standings(league):
     Generate league standings for a given league, sorted by points, goal difference, and goals scored.
     Returns a list of dictionaries with team data and calculated fields.
     """
+    # The model's default ordering is the league table order
     teams = TeamSeasonParticipation.objects.filter(league=league).select_related('team')
     standings = []
     for position, team in enumerate(teams, start=1):
@@ -25,8 +26,4 @@ def get_league_standings(league):
             'goal_difference': team.goal_difference,  # Use property directly
             'points': team.points,
         })
-    return sorted(
-        standings,
-        key=lambda x: (x['points'], x['goal_difference'], x['goals_scored']),
-        reverse=True
-    )
+    return standings

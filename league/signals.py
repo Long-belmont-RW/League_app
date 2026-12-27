@@ -74,6 +74,14 @@ def update_stats_on_match_save(sender, instance, created, **kwargs):
     if instance.status == MatchStatus.FINISHED:
         _apply_match_results(instance, multiplier=1)
 
+    # Finishing or reopening a match changes how many matches its players have played
+    was_finished = bool(old_state) and old_state.status == MatchStatus.FINISHED
+    if was_finished != (instance.status == MatchStatus.FINISHED):
+        for participation in PlayerSeasonParticipation.objects.filter(
+            league=instance.season, player__playerstats__match=instance
+        ):
+            participation.update_totals()
+
 @receiver(pre_delete, sender=Match)
 def revert_stats_on_delete(sender, instance, **kwargs):
     """Revert league stats if a FINISHED match is deleted."""

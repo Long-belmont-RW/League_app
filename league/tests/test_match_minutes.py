@@ -133,6 +133,10 @@ class MatchMinuteCalculationTest(TestCase):
         match = self.create_live_match(minutes_elapsed_raw=107)
         self.assertEqual(match.get_display_minute, "90 + 2'") # 107 raw - 15 HT = 92 playing
 
+        # Left live long after the end
+        match = self.create_live_match(minutes_elapsed_raw=300)
+        self.assertEqual(match.get_display_minute, "90+'")
+
         # Not live match
         match.status = MatchStatus.FINISHED
         match.save()

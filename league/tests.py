@@ -1,4 +1,7 @@
+from io import StringIO
+
 from django.core import mail
+from django.core.management import call_command
 from django.test import TestCase, Client
 from django.utils import timezone
 from django.contrib.auth import get_user_model
@@ -906,3 +909,84 @@ class PlayerProfileViewTests(TestCase):
 
         # Check if the correct template is used
         self.assertTemplateUsed(response, 'player_profile.html')
+
+
+class StandingsOrderTests(TestCase):
+    """Teams level on points are separated by goal difference, then goals scored."""
+
+    def setUp(self):
+        self.league = League.objects.create(year=2025, session='S', is_active=True)
+        for name, points, scored, conceded in (
+            ('Third', 3, 9, 8),
+            ('First', 3, 5, 0),
+            ('Second', 3, 4, 1),
+            ('Fourth', 1, 20, 0),
+        ):
+            TeamSeasonParticipation.objects.create(
+                team=Team.objects.create(name=name), league=self.league,
+                points=points, goals_scored=scored, goals_conceded=conceded,
+            )
+        self.expected = ['First', 'Second', 'Third', 'Fourth']
+
+    def test_league_table_page(self):
+        response = self.client.get(reverse('league_table', args=[self.league.id]))
+        standings = response.context['standings']
+        self.assertEqual([row['team'].name for row in standings], self.expected)
+        self.assertEqual([row['position'] for row in standings], [1, 2, 3, 4])
+
+    def test_home_page(self):
+        response = self.client.get(reverse('home'))
+        self.assertEqual([row.team.name for row in response.context['league_table']], self.expected[:3])
+
+    def test_fan_dashboard(self):
+        self.client.force_login(User.objects.create_user(email='fan@example.com', password='x'))
+        response = self.client.get(reverse('fan_dashboard'))
+        self.assertEqual([row.team.name for row in response.context['standings_top']], self.expected)
+
+
+class MatchesPlayedTests(TestCase):
+    def setUp(self):
+        self.league = League.objects.create(year=2025, session='S', is_active=True)
+        self.team = Team.objects.create(name='Home')
+        self.player = Player.objects.create(first_name='A', last_name='B', position='FW')
+        self.participation = PlayerSeasonParticipation.objects.create(
+            player=self.player, team=self.team, league=self.league
+        )
+        self.match = Match.objects.create(
+            season=self.league, home_team=self.team, away_team=Team.objects.create(name='Away'), date=timezone.now()
+        )
+
+    def _matches_played(self):
+        self.participation.refresh_from_db()
+        return self.participation.matches_played
+
+    def _set_status(self, status):
+        self.match.status = status
+        self.match.save()
+
+    def test_counts_finished_matches_only(self):
+        PlayerStats.objects.create(match=self.match, player=self.player)
+        self.assertEqual(self._matches_played(), 0)
+
+        self._set_status(MatchStatus.FINISHED)
+        self.assertEqual(self._matches_played(), 1)
+
+        self._set_status(MatchStatus.SCHEDULED)
+        self.assertEqual(self._matches_played(), 0)
+
+    def test_deleting_the_match_removes_it(self):
+        self._set_status(MatchStatus.FINISHED)
+        PlayerStats.objects.create(match=self.match, player=self.player)
+        self.assertEqual(self._matches_played(), 1)
+        self.match.delete()
+        self.assertEqual(self._matches_played(), 0)
+
+    def test_recalculate_command_repairs_old_counts(self):
+        League.objects.create(year=2025, session='F')  # two seasons in the same year
+        self._set_status(MatchStatus.FINISHED)
+        PlayerStats.objects.create(match=self.match, player=self.player)
+        PlayerSeasonParticipation.objects.update(matches_played=0)
+
+        call_command('recalculate_league', '2025', stdout=StringIO())
+
+        self.assertEqual(self._matches_played(), 1)
