@@ -195,41 +195,48 @@ class FantasyScoringService:
         self._update_leaderboard(match_week, team_week_points)
 
     def _update_leaderboard(self, match_week: FantasyMatchWeek, week_points_by_team_id: Dict[int, int]) -> None:
-        # Update/insert weekly entries and compute cumulative
         for team_id, points_week in week_points_by_team_id.items():
-            team = FantasyTeam.objects.get(id=team_id)
-
-            # Compute new cumulative total from previous overall entry
-            overall, _ = FantasyLeaderboard.objects.get_or_create(
-                fantasy_team=team, is_overall=True, defaults={"cumulative_points": 0}
-            )
-
-            cumulative_points = (overall.cumulative_points or 0) + int(points_week)
-
-            # Weekly entry for this week
             FantasyLeaderboard.objects.update_or_create(
-                fantasy_team=team,
+                fantasy_team_id=team_id,
                 fantasy_match_week=match_week,
-                defaults={
-                    "points_week": int(points_week),
-                    "cumulative_points": cumulative_points,
-                    "is_overall": False,
-                },
+                defaults={"points_week": int(points_week), "is_overall": False},
             )
-
-            # Update overall
-            overall.cumulative_points = cumulative_points
-            overall.save(update_fields=["cumulative_points", "updated_at"])
+            self._rebuild_cumulative_points(team_id)
 
         # Re-rank weekly entries (by points_week desc, then team name)
         weekly_entries = list(FantasyLeaderboard.objects.filter(fantasy_match_week=match_week, is_overall=False).select_related("fantasy_team"))
         weekly_entries.sort(key=lambda e: (-e.points_week, e.fantasy_team.name))
         self._assign_ranks(weekly_entries)
 
-        # Re-rank overall entries (by cumulative_points desc)
-        overall_entries = list(FantasyLeaderboard.objects.filter(is_overall=True).select_related("fantasy_team"))
+        # Re-rank overall entries (by cumulative_points desc) within this league only
+        overall_entries = list(
+            FantasyLeaderboard.objects.filter(
+                is_overall=True, fantasy_team__fantasy_league=self.fantasy_league
+            ).select_related("fantasy_team")
+        )
         overall_entries.sort(key=lambda e: (-e.cumulative_points, e.fantasy_team.name))
         self._assign_ranks(overall_entries)
+
+    def _rebuild_cumulative_points(self, team_id: int) -> None:
+        """Recompute running totals from the weekly entries.
+
+        Deriving totals, rather than adding to the stored one, keeps them correct
+        when a week is calculated more than once or out of order.
+        """
+        weekly_entries = list(
+            FantasyLeaderboard.objects.filter(
+                fantasy_team_id=team_id, is_overall=False, fantasy_match_week__isnull=False
+            ).order_by("fantasy_match_week__index")
+        )
+        total = 0
+        for entry in weekly_entries:
+            total += entry.points_week
+            entry.cumulative_points = total
+        FantasyLeaderboard.objects.bulk_update(weekly_entries, ["cumulative_points"])
+
+        FantasyLeaderboard.objects.update_or_create(
+            fantasy_team_id=team_id, is_overall=True, defaults={"cumulative_points": total}
+        )
 
     def _assign_ranks(self, entries: List[FantasyLeaderboard]) -> None:
         current_rank = 0

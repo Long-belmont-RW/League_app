@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from datetime import timedelta
 from decimal import Decimal
 from django import forms
 from django.contrib.auth import get_user_model
 from django.db.models import Count, F
+from django.utils import timezone
 
 from league.models import Player
 from .models import FantasyLeague, FantasyTeam, FantasyPlayer
@@ -79,7 +81,8 @@ class AddFantasyPlayerForm(forms.Form):
             fantasy_team=self.fantasy_team,
             player=player,
             price_at_purchase=player.price,
-            active_from=self.fantasy_team.fantasy_league.start_date,
+            # Score from the current week on, not for weeks before the purchase.
+            active_from=week.start_date if week else timezone.now().date(),
         )
         # Deduct balance
         self.fantasy_team.balance = (self.fantasy_team.balance or Decimal("0")) - player.price
@@ -113,23 +116,25 @@ class RemoveFantasyPlayerForm(forms.Form):
             fp = FantasyPlayer.objects.get(id=fp_id, fantasy_team=self.fantasy_team, active_to__isnull=True)
         except FantasyPlayer.DoesNotExist:
             raise forms.ValidationError("Fantasy player not found or already inactive")
+        week = get_current_week(self.fantasy_team.fantasy_league)
+        if week and not is_before_deadline(week):
+            raise forms.ValidationError("Deadline passed for this week")
         cleaned["fp"] = fp
+        cleaned["week"] = week
         return cleaned
 
     def save(self) -> FantasyPlayer:
         fp: FantasyPlayer = self.cleaned_data["fp"]
         team = self.fantasy_team
-        league: FantasyLeague = team.fantasy_league
-        # Week and deadline check
-        week = get_current_week(league)
-        if week and not is_before_deadline(week):
-            raise forms.ValidationError("Deadline passed for this week")
+        week = self.cleaned_data.get("week")
 
         # Refund based on league policy
         refund = fp.price_at_purchase if team.fantasy_league.sell_price_policy == FantasyLeague.SellPricePolicy.PURCHASE else fp.player.price
         team.balance = (team.balance or Decimal("0")) + refund
         team.save(update_fields=["balance", "updated_at"])
-        fp.active_to = team.fantasy_league.end_date
+        # Sold before the deadline, so the player stops scoring from this week on.
+        # Points from earlier weeks are kept.
+        fp.active_to = week.start_date - timedelta(days=1) if week else timezone.now().date()
         fp.save(update_fields=["active_to"])
 
         # Log transfer out if week exists
