@@ -1,3 +1,4 @@
+from django.core import mail
 from django.test import TestCase, Client
 from django.utils import timezone
 from django.contrib.auth import get_user_model
@@ -397,12 +398,12 @@ class LineupNotificationTests(TestCase):
         if not hasattr(settings, 'DEFAULT_FROM_EMAIL'):
             settings.DEFAULT_FROM_EMAIL = 'test@example.com'
 
-    @patch('users.signals.send_mail')
-    def test_notification_created_on_add_and_remove(self, mock_send_mail):
+    def test_notification_created_on_add_and_remove(self):
         initial_count = Notification.objects.filter(user=self.user).count()
 
         # Add to lineup -> should notify and email
-        LineupPlayer.objects.create(lineup=self.lineup, player=self.profile.player, is_starter=True)
+        with self.captureOnCommitCallbacks(execute=True):
+            LineupPlayer.objects.create(lineup=self.lineup, player=self.profile.player, is_starter=True)
         self.assertEqual(
             Notification.objects.filter(user=self.user).count(), initial_count + 1
         )
@@ -411,7 +412,8 @@ class LineupNotificationTests(TestCase):
         )
 
         # Remove from lineup -> should notify and email again
-        LineupPlayer.objects.filter(lineup=self.lineup, player=self.profile.player).delete()
+        with self.captureOnCommitCallbacks(execute=True):
+            LineupPlayer.objects.filter(lineup=self.lineup, player=self.profile.player).delete()
         self.assertEqual(
             Notification.objects.filter(user=self.user).count(), initial_count + 2
         )
@@ -419,8 +421,86 @@ class LineupNotificationTests(TestCase):
             Notification.objects.filter(user=self.user, title__icontains='removed').exists()                          
         )
                                                                                                                       
-        # Email + realtime called for both actions                                                                    
-        self.assertEqual(mock_send_mail.call_count, 2)
+        # One email for each change
+        self.assertEqual([m.to for m in mail.outbox], [['p1@example.com']] * 2)
+        self.assertIn('Selected', mail.outbox[0].subject)
+        self.assertIn('Lineup Update', mail.outbox[1].subject)
+
+    def test_finished_match_lineup_changes_notify_nobody(self):
+        self.match.status = MatchStatus.FINISHED
+        self.match.save()
+        with self.captureOnCommitCallbacks(execute=True):
+            LineupPlayer.objects.create(lineup=self.lineup, player=self.profile.player)
+            self.lineup.lineupplayer_set.all().delete()
+        self.assertEqual(Notification.objects.count(), 0)
+        self.assertEqual(mail.outbox, [])
+
+
+class LineupSaveNotificationTests(TestCase):
+    """Saving through the lineup manager only notifies players whose selection changed."""
+
+    def setUp(self):
+        self.league = League.objects.create(year=2025, session='S', is_active=True)
+        self.team = Team.objects.create(name='Dragons')
+        self.match = Match.objects.create(
+            season=self.league, home_team=self.team, away_team=Team.objects.create(name='Knights'),
+            date=timezone.now(),
+        )
+        self.player_ids = []
+        for i in range(12):
+            user = get_user_model().objects.create_user(email=f'p{i}@example.com', password='x', role='player')
+            player = user.userprofile.player
+            PlayerSeasonParticipation.objects.create(player=player, team=self.team, league=self.league)
+            self.player_ids.append(player.id)
+        self.client.force_login(
+            get_user_model().objects.create_user(email='admin@example.com', password='x', role='admin')
+        )
+
+    def _save(self, starters, substitutes=()):
+        mail.outbox.clear()
+        Notification.objects.all().delete()
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(
+                reverse('manage_lineup', args=[self.match.id]),
+                json.dumps({'team_id': self.team.id, 'starters': starters, 'substitutes': list(substitutes)}),
+                content_type='application/json',
+            )
+        self.assertEqual(response.status_code, 200, response.content)
+        return response.json()['data']
+
+    def _notified(self, title_part):
+        return set(
+            Notification.objects.filter(title__icontains=title_part).values_list('user__email', flat=True)
+        )
+
+    def test_first_save_notifies_every_selected_player(self):
+        self._save(self.player_ids[:11])
+        self.assertEqual(self._notified('selected'), {f'p{i}@example.com' for i in range(11)})
+        self.assertEqual(self._notified('removed'), set())
+        self.assertEqual(len(mail.outbox), 11)
+
+    def test_resaving_the_same_lineup_notifies_nobody(self):
+        self._save(self.player_ids[:11])
+        self._save(self.player_ids[:11])
+        self.assertEqual(Notification.objects.count(), 0)
+        self.assertEqual(mail.outbox, [])
+
+    def test_swapping_one_player_notifies_only_those_two(self):
+        self._save(self.player_ids[:11])
+        self._save(self.player_ids[1:12])
+        self.assertEqual(self._notified('selected'), {'p11@example.com'})
+        self.assertEqual(self._notified('removed'), {'p0@example.com'})
+        self.assertEqual(len(mail.outbox), 2)
+
+    def test_reordering_and_benching_are_saved(self):
+        self._save(self.player_ids[:11], self.player_ids[11:])
+        starters = [self.player_ids[11], *reversed(self.player_ids[1:11])]
+        data = self._save(starters, [self.player_ids[0]])
+        self.assertEqual([p['id'] for p in data['starters']], starters)
+        self.assertEqual([p['id'] for p in data['substitutes']], [self.player_ids[0]])
+        lineup = Lineup.objects.get(match=self.match, team=self.team)
+        self.assertEqual([lp.player_id for lp in lineup.get_starters()], starters)
+
 
 class TestComprehensiveLeagueUpdate(TestCase):
     def setUp(self):

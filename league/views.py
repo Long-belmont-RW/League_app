@@ -896,22 +896,25 @@ def handle_lineup_save(request, match, permissions):
         # Save the lineup within a transaction
         with transaction.atomic():
             lineup, _ = Lineup.objects.get_or_create(team=team, match=match)
-            lineup.lineupplayer_set.all().delete()
 
-            lineup_players = []
-            for i, player_id in enumerate(starter_ids):
-                lineup_players.append(LineupPlayer(lineup=lineup, player_id=player_id, is_starter=True, position=i))
-            for i, player_id in enumerate(substitute_ids):
-                lineup_players.append(LineupPlayer(lineup=lineup, player_id=player_id, is_starter=False, position=i))
-            
-            LineupPlayer.objects.bulk_create(lineup_players)
+            # Only delete players who left and create players who joined, so that
+            # the LineupPlayer signals notify exactly the people affected.
+            lineup.lineupplayer_set.exclude(player_id__in=all_player_ids).delete()
+            slots = [(player_id, True, i) for i, player_id in enumerate(starter_ids)]
+            slots += [(player_id, False, i) for i, player_id in enumerate(substitute_ids)]
+            for player_id, is_starter, position in slots:
+                LineupPlayer.objects.update_or_create(
+                    lineup=lineup,
+                    player_id=player_id,
+                    defaults={'is_starter': is_starter, 'position': position},
+                )
 
             lineup.formation = formation
             lineup.save()
 
         # Return success response with the saved data
-        saved_starters = LineupPlayer.objects.filter(lineup=lineup, is_starter=True).select_related('player').order_by('id')
-        saved_subs = LineupPlayer.objects.filter(lineup=lineup, is_starter=False).select_related('player').order_by('id')
+        saved_starters = LineupPlayer.objects.filter(lineup=lineup, is_starter=True).select_related('player').order_by('position')
+        saved_subs = LineupPlayer.objects.filter(lineup=lineup, is_starter=False).select_related('player').order_by('position')
 
         starters_serialized = [serialize_player(lp.player) for lp in saved_starters]
         substitutes_serialized = [serialize_player(lp.player) for lp in saved_subs]
